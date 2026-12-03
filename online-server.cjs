@@ -6,6 +6,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const ROOT = path.join(__dirname, 'metall-fight-web');
 const rooms = new Map();
+const joinAttempts = new Map();
 const port = Number(process.env.PORT || 8080);
 const mime = {'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.png':'image/png','.webp':'image/webp','.jpg':'image/jpeg','.mp3':'audio/mpeg','.wav':'audio/wav','.woff2':'font/woff2'};
 const token = () => crypto.randomBytes(24).toString('base64url');
@@ -23,11 +24,20 @@ const server=http.createServer(async(req,res)=>{
   if(url.pathname==='/api/health'&&req.method==='GET')return json(res,200,{ok:true});
   if(url.pathname==='/api/rooms'&&req.method==='POST'){
    if(rooms.size>=200)return json(res,503,{error:'Сервер заполнен'});
-   let code;do{code=crypto.randomBytes(4).toString('hex').slice(0,6).toUpperCase()}while(rooms.has(code));
+   let code;do{code=String(crypto.randomInt(1000,10000))}while(rooms.has(code));
    const host={token:token(),stream:null}, room={code,players:[host,null],updated:Date.now(),started:false};rooms.set(code,room);return json(res,201,{code,token:host.token,side:0});
   }
-  const match=url.pathname.match(/^\/api\/rooms\/([A-F0-9]{6})\/(join|events|message|leave)$/);
-  if(match){const room=rooms.get(match[1]);if(!room)return json(res,404,{error:'Комната не найдена'});room.updated=Date.now();const action=match[2];
+  const match=url.pathname.match(/^\/api\/rooms\/(\d{4})\/(join|events|message|leave)$/);
+  if(match){const action=match[2];
+   if(action==='join'&&req.method==='POST'){
+    // Limit guesses, including attempts against rooms that do not exist.
+    const address=req.socket.remoteAddress||'unknown',now=Date.now();
+    let attempts=joinAttempts.get(address);
+    if(!attempts||now-attempts.start>=60000)attempts={start:now,count:0};
+    attempts.count++;joinAttempts.set(address,attempts);
+    if(attempts.count>40)return json(res,429,{error:'Слишком много попыток. Попробуй через минуту'});
+   }
+   const room=rooms.get(match[1]);if(!room)return json(res,404,{error:'Комната не найдена'});room.updated=Date.now();
    if(action==='join'&&req.method==='POST'){if(room.players[1]||room.started)return json(res,409,{error:'Комната занята или бой уже начался'});const guest={token:token(),stream:null};room.players[1]=guest;return json(res,201,{code:room.code,token:guest.token,side:1});}
    if(action==='events'&&req.method==='GET'){const index=room.players.findIndex(p=>p&&p.token===url.searchParams.get('token'));if(index<0)return json(res,403,{error:'Нет доступа'});const p=room.players[index];clearTimeout(p.disconnectTimer);if(p.stream)p.stream.end();res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache, no-transform','Connection':'keep-alive','X-Accel-Buffering':'no'});res.write(': connected\n\n');p.stream=res;send(p,'connected',{side:index,opponent:!!room.players[1-index]});if(room.players[1-index]?.stream)send(room.players[1-index],'opponent-joined');req.on('close',()=>{if(p.stream!==res)return;p.stream=null;p.disconnectTimer=setTimeout(()=>closePlayer(room,index),7000)});return;}
    if(req.method==='POST'){const data=await body(req);const index=room.players.findIndex(p=>p&&p.token===data.token);if(index<0)return json(res,403,{error:'Нет доступа'});if(action==='leave'){closePlayer(room,index);return json(res,200,{ok:true})}
@@ -43,6 +53,6 @@ const server=http.createServer(async(req,res)=>{
   res.writeHead(200,{'Content-Type':mime[path.extname(target).toLowerCase()]||'application/octet-stream','Content-Length':file.size,'X-Content-Type-Options':'nosniff'});if(req.method==='HEAD')return res.end();fs.createReadStream(target).pipe(res);
  }catch(error){if(!res.headersSent)json(res,400,{error:'Ошибка запроса'});else res.end();}
 });
-setInterval(()=>{const now=Date.now();for(const room of rooms.values()){for(const player of room.players)if(player?.stream)player.stream.write(': ping\n\n');if(now-room.updated>30*60*1000){for(const p of room.players)p?.stream?.end();rooms.delete(room.code)}}},15000).unref();
+setInterval(()=>{const now=Date.now();for(const [address,attempts] of joinAttempts)if(now-attempts.start>=60000)joinAttempts.delete(address);for(const room of rooms.values()){for(const player of room.players)if(player?.stream)player.stream.write(': ping\n\n');if(now-room.updated>30*60*1000){for(const p of room.players)p?.stream?.end();rooms.delete(room.code)}}},15000).unref();
 server.listen(port,'0.0.0.0',()=>console.log(`Metall Fight: http://localhost:${port}`));
 
